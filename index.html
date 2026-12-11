@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plate Scanner</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px; background: #111418; color: #e8eaed; font: 16px/1.4 system-ui, sans-serif; }
+  main { max-width: 900px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 10px; }
+  button, .file, select { font: inherit; color: #e8eaed; background: #2a313b; border: 1px solid #434c59; border-radius: 8px; padding: 9px 14px; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #1a73e8; border-color: #1a73e8; }
+  .file input { display: none; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; align-items: center; }
+  #status { color: #aab2bd; min-height: 22px; }
+  #stage { position: relative; background: #000; border-radius: 10px; overflow: hidden; }
+  #video { display: block; width: 100%; }
+  #overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #banner { margin: 10px 0; padding: 12px; border-radius: 10px; text-align: center; font-size: 22px; font-weight: 700; background: #2a313b; overflow-wrap: anywhere; }
+  details { background: #1b2027; border-radius: 10px; padding: 10px 12px; margin: 10px 0; }
+  summary { cursor: pointer; font-weight: 600; }
+  textarea { width: 100%; min-height: 130px; background: #0d1013; color: inherit; border: 1px solid #434c59; border-radius: 8px; padding: 8px; font: 15px/1.5 ui-monospace, monospace; }
+  label.set { display: flex; gap: 8px; align-items: center; }
+  input.text { font: inherit; background: #0d1013; color: inherit; border: 1px solid #434c59; border-radius: 8px; padding: 8px; min-width: 0; flex: 1; }
+  label.set input.text { width: 190px; flex: none; }
+  td button { padding: 3px 10px; }
+  label.set input { width: 80px; font: inherit; background: #0d1013; color: inherit; border: 1px solid #434c59; border-radius: 6px; padding: 5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td { padding: 4px 6px; border-bottom: 1px solid #2a313b; vertical-align: top; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Plate Scanner</h1>
+  <div class="row">
+    <button id="start" class="primary" disabled>Start camera</button>
+    <button id="stop" disabled>Stop</button>
+    <select id="camera" hidden></select>
+    <label class="file">Test a photo / video<input id="media" type="file" accept="image/*,video/*"></label>
+  </div>
+  <div id="status">Loading the plate models...</div>
+  <div id="stage"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+  <div id="banner">No plate yet</div>
+
+  <details id="listBox">
+    <summary>Approved plates (<span id="count">0</span>)</summary>
+    <div class="row">
+      <input id="newPlate" class="text" placeholder="Plate" autocapitalize="characters">
+      <input id="newInfo" class="text" placeholder="Info">
+      <button id="add" class="primary">Add / update</button>
+    </div>
+    <table><tbody id="entries"></tbody></table>
+    <p>Or edit everything at once, one per line: <code>VDP 6338 (19/168A)</code>. Saved in this browser only.</p>
+    <textarea id="list" spellcheck="false" autocapitalize="characters" placeholder="VDP 6338 (19/168A)"></textarea>
+    <div class="row"><label class="file">Load approved.txt<input id="listFile" type="file" accept=".txt,text/plain"></label><button id="saveList">Download approved.txt</button></div>
+  </details>
+
+  <details>
+    <summary>Log (<span id="logCount">0</span>)</summary>
+    <div class="row"><button id="download">Download plates.csv</button><button id="clear">Clear log</button></div>
+    <table><tbody id="log"></tbody></table>
+  </details>
+
+  <details>
+    <summary>Settings</summary>
+    <div class="row"><label class="set">Approved message <input id="okText" class="text" maxlength="40" value="APPROVED"></label></div>
+    <div class="row"><label class="set">Not approved message <input id="noText" class="text" maxlength="40" value="NOT APPROVED"></label></div>
+    <div class="row"><label class="set">Reads needed <input id="hits" type="number" min="1" max="12" value="5"></label></div>
+    <div class="row"><label class="set">Agreement (0.5 to 1) <input id="agreement" type="number" min="0.5" max="1" step="0.05" value="0.7"></label></div>
+    <div class="row"><label class="set">Hold result (seconds) <input id="hold" type="number" min="0" max="10" step="0.5" value="1"></label></div>
+  </details>
+</main>
+
+<script src="plate_models.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const video = $("video"), overlay = $("overlay"), ctx = overlay.getContext("2d");
+const grab = document.createElement("canvas"), grabCtx = grab.getContext("2d", { willReadFrequently: true });
+const COLOURS = { "APPROVED": "#00c800", "NOT APPROVED": "#ff2020", "CHECKING": "#ffd700" };
+const ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- storage (may be blocked in some browsers) ---------- */
+function load(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+function save(key, value) { try { localStorage.setItem(key, value); } catch (e) {} }
+
+/* ---------- approved list ---------- */
+const clean = text => text.toUpperCase().replace(/[^A-Z0-9]/g, "");
+let plates = new Map();                       // VDP6338 -> { written, info }
+
+function parseList() {
+  plates = new Map();
+  const entry = /([^(),;]+)(?:\(((?:[^()]|\([^()]*\))*)\))?/g;
+  for (const line of $("list").value.replace(/^﻿/, "").split(/\r?\n/)) {
+    for (const m of line.matchAll(entry)) {
+      if (clean(m[1])) plates.set(clean(m[1]), { written: m[1].trim().replace(/\s+/g, " ").toUpperCase(), info: (m[2] || "").trim() });
+    }
+  }
+  $("count").textContent = plates.size;
+  save("plateList", $("list").value);
+  showEntries();
+}
+const listText = () => [...plates.values()].map(p => p.info ? `${p.written} (${p.info})` : p.written).join("\n");
+
+function showEntries() {
+  $("entries").replaceChildren(...[...plates].map(([key, p]) => {
+    const tr = document.createElement("tr");
+    for (const value of [p.written, p.info]) tr.appendChild(document.createElement("td")).textContent = value;
+    const button = tr.appendChild(document.createElement("td")).appendChild(document.createElement("button"));
+    button.textContent = "Remove";
+    button.addEventListener("click", () => { plates.delete(key); setList(listText()); });
+    return tr;
+  }));
+}
+function setList(text) { $("list").value = text; parseList(); tracks = []; }
+
+function addPlate() {
+  const written = $("newPlate").value.replace(/[(),;]/g, " ").trim().replace(/\s+/g, " ").toUpperCase();
+  if (!clean(written)) { $("newPlate").focus(); return; }
+  plates.set(clean(written), { written, info: $("newInfo").value.replace(/[()]/g, "").trim() });
+  setList(listText());
+  $("newPlate").value = $("newInfo").value = "";
+}
+
+/* your own wording for the two results */
+const wording = status => $(status === "APPROVED" ? "okText" : "noText").value.trim() || status;
+
+function saveFile(name, text, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\uFEFF" + text + "\r\n"], { type }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const statusOf = text => plates.has(text) ? "APPROVED" : "NOT APPROVED";     // exact match only
+function labelOf(text) {
+  const p = plates.get(text);
+  return !p ? text : p.info ? `${p.written} | ${p.info}` : p.written;
+}
+
+/* ---------- models ---------- */
+let detector, ocr;
+function bytes(name) {
+  const raw = atob(PLATE_MODELS[name]);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  delete PLATE_MODELS[name];
+  return out;
+}
+
+/* Bilinear resize of a region, the same way OpenCV does it. Calls put(x, y, r, g, b). */
+function resize(img, sx, sy, sw, sh, dw, dh, put) {
+  const d = img.data, W = img.width;
+  for (let y = 0; y < dh; y++) {
+    const fy = Math.min(Math.max((y + 0.5) * sh / dh - 0.5, 0), sh - 1);
+    const y0 = Math.floor(fy), y1 = Math.min(y0 + 1, sh - 1), wy = fy - y0;
+    for (let x = 0; x < dw; x++) {
+      const fx = Math.min(Math.max((x + 0.5) * sw / dw - 0.5, 0), sw - 1);
+      const x0 = Math.floor(fx), x1 = Math.min(x0 + 1, sw - 1), wx = fx - x0;
+      const a = ((sy + y0) * W + sx + x0) * 4, b = ((sy + y0) * W + sx + x1) * 4;
+      const c = ((sy + y1) * W + sx + x0) * 4, e = ((sy + y1) * W + sx + x1) * 4;
+      const mix = k => Math.round((d[a + k] * (1 - wx) + d[b + k] * wx) * (1 - wy) + (d[c + k] * (1 - wx) + d[e + k] * wx) * wy);
+      put(x, y, mix(0), mix(1), mix(2));
+    }
+  }
+}
+
+async function detect(img) {
+  const S = 384, ratio = Math.min(S / img.width, S / img.height);
+  const w = Math.round(img.width * ratio), h = Math.round(img.height * ratio);
+  const padX = (S - w) / 2, padY = (S - h) / 2, left = Math.round(padX - 0.1), top = Math.round(padY - 0.1);
+  const input = new Float32Array(3 * S * S).fill(114 / 255);
+  resize(img, 0, 0, img.width, img.height, w, h, (x, y, r, g, b) => {
+    const i = (y + top) * S + x + left;
+    input[i] = r / 255; input[i + S * S] = g / 255; input[i + 2 * S * S] = b / 255;
+  });
+  const out = (await detector.run({ images: new ort.Tensor("float32", input, [1, 3, S, S]) })).output0;
+  const boxes = [];
+  for (let i = 0; i < out.dims[0]; i++) {
+    const [, x1, y1, x2, y2, , score] = out.data.subarray(i * 7, i * 7 + 7);
+    if (score < 0.4) continue;
+    const box = [Math.trunc((x1 - padX) / ratio), Math.trunc((y1 - padY) / ratio), Math.trunc((x2 - padX) / ratio), Math.trunc((y2 - padY) / ratio)];
+    box[0] = Math.max(box[0], 0); box[1] = Math.max(box[1], 0);
+    box[2] = Math.min(box[2], img.width); box[3] = Math.min(box[3], img.height);
+    if (box[2] - box[0] > 4 && box[3] - box[1] > 4) boxes.push(box);
+  }
+  return boxes;
+}
+
+async function readPlate(img, [x1, y1, x2, y2]) {
+  const input = new Uint8Array(64 * 128 * 3);
+  resize(img, x1, y1, x2 - x1, y2 - y1, 128, 64, (x, y, r, g, b) => input.set([r, g, b], (y * 128 + x) * 3));
+  const probs = (await ocr.run({ input: new ort.Tensor("uint8", input, [1, 64, 128, 3]) })).plate.data;
+  let text = ""; const confs = [];
+  for (let slot = 0; slot < 10; slot++) {
+    let best = 0;
+    for (let c = 1; c < 37; c++) if (probs[slot * 37 + c] > probs[slot * 37 + best]) best = c;
+    text += ALPHABET[best]; confs.push(probs[slot * 37 + best]);
+  }
+  text = clean(text.replace(/_+$/, ""));
+  const conf = confs.slice(0, text.length).reduce((a, b) => a + b, 0) / Math.max(text.length, 1);
+  return { text, conf };
+}
+
+async function readFrame(source, width, height) {
+  grab.width = width; grab.height = height;
+  grabCtx.drawImage(source, 0, 0, width, height);
+  const img = grabCtx.getImageData(0, 0, width, height);
+  const found = [];
+  for (const box of await detect(img)) {
+    const r = await readPlate(img, box);
+    if (r.text.length >= 2 && r.conf >= 0.5) found.push({ ...r, box });
+  }
+  return found;
+}
+
+/* ---------- tracking and voting ---------- */
+function matching(a, b) {                       // characters in common, longest block first
+  let best = 0, ai = 0, bi = 0;
+  for (let i = 0; i < a.length; i++) for (let j = 0; j < b.length; j++) {
+    let k = 0;
+    while (i + k < a.length && j + k < b.length && a[i + k] === b[j + k]) k++;
+    if (k > best) { best = k; ai = i; bi = j; }
+  }
+  return best ? best + matching(a.slice(0, ai), b.slice(0, bi)) + matching(a.slice(ai + best), b.slice(bi + best)) : 0;
+}
+const similarity = (a, b) => 2 * matching(a, b) / (a.length + b.length);
+const near = (a, b) => {
+  const dx = Math.abs(a[0] + a[2] - b[0] - b[2]) / 2, dy = Math.abs(a[1] + a[3] - b[1] - b[3]) / 2;
+  const w = Math.max(a[2] - a[0], b[2] - b[0]);
+  return dx < 1.5 * w && dy < w;
+};
+
+let tracks = [];
+const reported = new Map();
+
+function update(found) {
+  const now = Date.now() / 1000;
+  const hits = Number($("hits").value) || 5, agreement = Number($("agreement").value) || 0.7;
+  tracks = tracks.filter(t => now - t.last <= 2.5);
+  const used = new Set(), marks = [];
+  let newResult = false;
+  for (const { text, conf, box } of found) {
+    let track = tracks.find(t => !used.has(t) && near(t.box, box));
+    if (!track) { track = { reads: [] }; tracks.push(track); }
+    else if (similarity(track.reads[track.reads.length - 1].text, text) < 0.5) track.reads = [];
+    used.add(track);
+    track.box = box; track.last = now;
+    track.reads.push({ text, conf });
+    if (track.reads.length > 12) track.reads.shift();
+
+    const votes = new Map(), counts = new Map();
+    for (const r of track.reads) {
+      votes.set(r.text, (votes.get(r.text) || 0) + r.conf);
+      counts.set(r.text, (counts.get(r.text) || 0) + 1);
+    }
+    const total = [...votes.values()].reduce((a, b) => a + b, 0);
+    const [best, score] = [...votes].reduce((a, b) => b[1] > a[1] ? b : a);
+    const share = score / total;
+    if (counts.get(best) < hits || share < agreement) {
+      marks.push({ label: best + "?", status: "CHECKING", box });
+      continue;
+    }
+    const status = statusOf(best), final = best + status;
+    if (track.final !== final) { track.final = final; newResult = true; }
+    addLog(best, status, share, now);
+    marks.push({ label: labelOf(best), status, box });
+  }
+  return { marks, newResult };
+}
+
+/* ---------- log ---------- */
+let log = [];
+try { log = JSON.parse(load("plateLog")) || []; } catch (e) {}
+
+function addLog(text, status, share, now) {
+  const key = text + status, last = reported.get(key);
+  reported.set(key, now);
+  if (last !== undefined && now - last < 30) return;
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  log.push([stamp, text, share.toFixed(2), status, plates.get(text)?.info || ""]);
+  if (log.length > 2000) log.shift();
+  save("plateLog", JSON.stringify(log));
+  showLog();
+}
+function showLog() {
+  $("logCount").textContent = log.length;
+  $("log").replaceChildren(...log.slice(-50).reverse().map(row => {
+    const tr = document.createElement("tr");
+    for (const value of [row[0], row[1], row[3], row[4]]) tr.appendChild(document.createElement("td")).textContent = value;
+    tr.cells[2].style.color = COLOURS[row[3]];
+    return tr;
+  }));
+}
+
+/* ---------- drawing ---------- */
+function draw(marks) {
+  const unit = Math.max(overlay.width, overlay.height) / 640;
+  for (const { label, status, box: [x1, y1, x2, y2] } of marks) {
+    const colour = COLOURS[status], radius = Math.max(12 * unit, (x2 - x1) / 8);
+    ctx.strokeStyle = ctx.fillStyle = colour;
+    ctx.lineWidth = 3 * unit;
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.beginPath();
+    ctx.arc((x1 + x2) / 2, Math.max(y1 - radius - 8 * unit, radius + 2), radius, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.font = `bold ${20 * unit}px system-ui, sans-serif`;
+    const width = ctx.measureText(label).width;
+    const x = Math.max(0, Math.min(x1, overlay.width - width - 5)), y = Math.min(y2 + 26 * unit, overlay.height - 8);
+    ctx.lineWidth = 4 * unit; ctx.strokeStyle = "#000";
+    ctx.strokeText(label, x, y);
+    ctx.fillText(label, x, y);
+  }
+}
+function banner(marks) {
+  const main = marks.find(m => m.status !== "CHECKING") || marks[0];
+  if (!main) return;                            // keep showing the last result
+  $("banner").textContent = main.status === "CHECKING" ? `Checking ${main.label}` : `${wording(main.status)}: ${main.label}`;
+  $("banner").style.background = COLOURS[main.status];
+  $("banner").style.color = main.status === "NOT APPROVED" ? "#fff" : "#000";
+}
+
+/* ---------- camera and video ---------- */
+let session = 0, stream = null, fileUrl = null, wakeLock = null;
+
+function stop() {
+  session++;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  video.pause(); video.removeAttribute("src"); video.srcObject = null; video.load();
+  if (fileUrl) URL.revokeObjectURL(fileUrl);
+  fileUrl = null;
+  if (wakeLock) wakeLock.release().catch(() => {});
+  wakeLock = null;
+  tracks = [];
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  $("stop").disabled = true;
+}
+
+async function scan(mine) {
+  while (mine === session && !video.ended) {
+    if (video.readyState < 2 || !video.videoWidth) { await sleep(100); continue; }
+    try {
+      const found = await readFrame(video, video.videoWidth, video.videoHeight);
+      if (mine !== session) return;
+      const { marks, newResult } = update(found);
+      overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+      draw(marks); banner(marks);
+      if (newResult) {                          // hold the box; the video keeps playing
+        const wait = Math.max(0, Number($("hold").value) || 0);
+        await sleep(wait * 1000);
+        tracks.forEach(t => t.last += wait);
+      } else {
+        await sleep(15);
+      }
+    } catch (e) {
+      $("status").textContent = "Scanning error: " + e.message;
+      return;
+    }
+  }
+}
+
+async function startCamera() {
+  stop();
+  const mine = session;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $("status").textContent = "The camera only works from an https:// address or a file opened on a computer.";
+    return;
+  }
+  const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  const id = $("camera").value;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: id ? { ...size, deviceId: { exact: id } } : { ...size, facingMode: "environment" } });
+    if (mine !== session) { s.getTracks().forEach(t => t.stop()); return; }
+    stream = s;
+    video.srcObject = s;
+    await video.play();
+  } catch (e) {
+    $("status").textContent = "Could not open the camera: " + e.message + " Check the browser's camera permission.";
+    return;
+  }
+  $("stop").disabled = false;
+  $("status").textContent = `Scanning (${video.videoWidth}x${video.videoHeight})`;
+  listCameras();
+  navigator.wakeLock?.request("screen").then(l => wakeLock = l).catch(() => {});
+  scan(mine);
+}
+
+async function listCameras() {
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+  const current = stream?.getVideoTracks()[0].getSettings().deviceId;
+  $("camera").replaceChildren(...cams.map((c, i) => new Option(c.label || `Camera ${i + 1}`, c.deviceId, false, c.deviceId === current)));
+  $("camera").hidden = cams.length < 2;
+}
+
+async function openMedia(file) {
+  stop();
+  const mine = session;
+  fileUrl = URL.createObjectURL(file);
+  try {
+    if (file.type.startsWith("image/")) {       // a photo gets one read, no voting
+      const image = new Image();
+      image.src = fileUrl;
+      await image.decode();
+      const found = await readFrame(image, image.naturalWidth, image.naturalHeight);
+      if (mine !== session) return;
+      // show the photo inside the video area, using the video's poster
+      video.poster = fileUrl;
+      overlay.width = image.naturalWidth; overlay.height = image.naturalHeight;
+      const marks = found.map(f => ({ label: labelOf(f.text), status: statusOf(f.text), box: f.box }));
+      await sleep(100);
+      draw(marks); banner(marks);
+      $("status").textContent = found.length ? "Photo read." : "No car plate found.";
+    } else {
+      video.removeAttribute("poster");
+      video.src = fileUrl;
+      await video.play();
+      $("stop").disabled = false;
+      $("status").textContent = "Scanning video file";
+      scan(mine);
+    }
+  } catch (e) {
+    $("status").textContent = "Could not open that file.";
+  }
+}
+
+/* ---------- start up ---------- */
+$("list").value = load("plateList") || "";
+$("list").addEventListener("input", () => { parseList(); tracks = []; });
+$("listFile").addEventListener("change", async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  $("list").value = (await file.text()).replace(/^﻿/, "");
+  parseList(); tracks = [];
+  e.target.value = "";
+});
+$("start").addEventListener("click", () => { video.removeAttribute("poster"); startCamera(); });
+$("stop").addEventListener("click", () => { stop(); $("status").textContent = "Stopped."; });
+$("camera").addEventListener("change", startCamera);
+$("media").addEventListener("change", e => { if (detector && ocr && e.target.files[0]) openMedia(e.target.files[0]); e.target.value = ""; });
+$("clear").addEventListener("click", () => {
+  if (!confirm("Delete the whole log?")) return;
+  log = []; reported.clear(); save("plateLog", "[]"); showLog();
+});
+$("download").addEventListener("click", () => {
+  const csv = log.map(r => r.map(v => /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v).join(",")).join("\r\n");
+  saveFile("plates.csv", csv, "text/csv");
+});
+$("add").addEventListener("click", addPlate);
+for (const id of ["newPlate", "newInfo"]) $(id).addEventListener("keydown", e => { if (e.key === "Enter") addPlate(); });
+$("saveList").addEventListener("click", () => saveFile("approved.txt", listText().replace(/\n/g, "\r\n"), "text/plain"));
+for (const id of ["okText", "noText", "hits", "agreement", "hold"]) {      // remember settings
+  const saved = load("plate_" + id);
+  if (saved !== null) $(id).value = saved;
+  $(id).addEventListener("input", () => save("plate_" + id, $(id).value));
+}
+parseList();
+showLog();
+if (!plates.size) $("listBox").open = true;
+
+(async () => {
+  if (!window.PLATE_MODELS) {
+    $("status").textContent = "plate_models.js is missing. Put it in the same folder as this page.";
+    return;
+  }
+  try {
+    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+    ort.env.wasm.numThreads = 1;
+    detector = await ort.InferenceSession.create(bytes("detector"));
+    ocr = await ort.InferenceSession.create(bytes("ocr"));
+    $("start").disabled = false;
+    $("status").textContent = "Ready. Press Start camera.";
+  } catch (e) {
+    $("status").textContent = "Could not load the models. Check your internet connection and reload. " + (e.message || "");
+  }
+})();
+</script>
+</body>
+</html>
