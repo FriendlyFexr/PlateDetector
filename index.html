@@ -52,8 +52,8 @@
       <button id="add" class="primary">Add / update</button>
     </div>
     <table><tbody id="entries"></tbody></table>
-    <p>Or edit everything at once, one per line: <code>VDP 6338 (19/168A)</code>. Saved in this browser only.</p>
-    <textarea id="list" spellcheck="false" autocapitalize="characters" placeholder="VDP 6338 (19/168A)"></textarea>
+    <p>Or edit everything at once, one per line: <code>ABC 1234 (Info)</code>. Saved in this browser only.</p>
+    <textarea id="list" spellcheck="false" autocapitalize="characters" placeholder="ABC 1234 (Info)"></textarea>
     <div class="row"><label class="file">Load approved.txt<input id="listFile" type="file" accept=".txt,text/plain"></label><button id="saveList">Download approved.txt</button></div>
   </details>
 
@@ -91,7 +91,7 @@ function save(key, value) { try { localStorage.setItem(key, value); } catch (e) 
 
 /* ---------- approved list ---------- */
 const clean = text => text.toUpperCase().replace(/[^A-Z0-9]/g, "");
-let plates = new Map();                       // VDP6338 -> { written, info }
+let plates = new Map();                       // ABC1234 -> { written, info }
 
 function parseList() {
   plates = new Map();
