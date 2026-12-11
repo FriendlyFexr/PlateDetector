@@ -52,8 +52,8 @@
       <button id="add" class="primary">Add / update</button>
     </div>
     <table><tbody id="entries"></tbody></table>
-    <p>Or edit everything at once, one per line: <code>ABC 1234 (Extras)</code>. Saved in this browser only.</p>
-    <textarea id="list" spellcheck="false" autocapitalize="characters" placeholder="ABC 1234 (Extras)"></textarea>
+    <p>Or edit everything at once, one per line: <code>VDP 6338 (19/168A)</code>. Saved in this browser only.</p>
+    <textarea id="list" spellcheck="false" autocapitalize="characters" placeholder="VDP 6338 (19/168A)"></textarea>
     <div class="row"><label class="file">Load approved.txt<input id="listFile" type="file" accept=".txt,text/plain"></label><button id="saveList">Download approved.txt</button></div>
   </details>
 
@@ -67,6 +67,7 @@
     <summary>Settings</summary>
     <div class="row"><label class="set">Approved message <input id="okText" class="text" maxlength="40" value="APPROVED"></label></div>
     <div class="row"><label class="set">Not approved message <input id="noText" class="text" maxlength="40" value="NOT APPROVED"></label></div>
+    <div class="row"><label><input id="fixQ" type="checkbox" checked> Sarawak fix: read GAA 1234 as QAA 1234</label></div>
     <div class="row"><label class="set">Reads needed <input id="hits" type="number" min="1" max="12" value="5"></label></div>
     <div class="row"><label class="set">Agreement (0.5 to 1) <input id="agreement" type="number" min="0.5" max="1" step="0.05" value="0.7"></label></div>
     <div class="row"><label class="set">Hold result (seconds) <input id="hold" type="number" min="0" max="10" step="0.5" value="1"></label></div>
@@ -191,6 +192,10 @@ async function detect(img) {
   return boxes;
 }
 
+/* The model can mistake Q for G. A leading G followed by two letters and then the
+   number is taken to be a Sarawak Q plate. */
+const fixLeadingQ = text => $("fixQ").checked && /^G[A-Z]{2}\d{1,4}[A-Z]?$/.test(text) ? "Q" + text.slice(1) : text;
+
 async function readPlate(img, [x1, y1, x2, y2]) {
   const input = new Uint8Array(64 * 128 * 3);
   resize(img, x1, y1, x2 - x1, y2 - y1, 128, 64, (x, y, r, g, b) => input.set([r, g, b], (y * 128 + x) * 3));
@@ -203,7 +208,7 @@ async function readPlate(img, [x1, y1, x2, y2]) {
   }
   text = clean(text.replace(/_+$/, ""));
   const conf = confs.slice(0, text.length).reduce((a, b) => a + b, 0) / Math.max(text.length, 1);
-  return { text, conf };
+  return { text: fixLeadingQ(text), conf };
 }
 
 async function readFrame(source, width, height) {
@@ -459,6 +464,8 @@ for (const id of ["okText", "noText", "hits", "agreement", "hold"]) {      // re
   if (saved !== null) $(id).value = saved;
   $(id).addEventListener("input", () => save("plate_" + id, $(id).value));
 }
+$("fixQ").checked = load("plate_fixQ") !== "off";
+$("fixQ").addEventListener("change", () => { save("plate_fixQ", $("fixQ").checked ? "on" : "off"); tracks = []; });
 parseList();
 showLog();
 if (!plates.size) $("listBox").open = true;
